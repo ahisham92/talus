@@ -286,7 +286,7 @@ test("staged drawdown: free-draining soils give the conventional F; clays give a
 // ---- batch of 2026-11-24: revetment reinforcement, more loads, solving for an input
 
 import { solveFor, goalsFor } from "../talus_app/static/engine/analyse.js";
-import { buildCases } from "../talus_app/static/engine/project.js";
+import { buildCases, seismicCoefficients } from "../talus_app/static/engine/project.js";
 
 test("a revetment takes a pile row and geogrids, and they only help", () => {
   const plain = analyse(complete({ type: "revetment" }));
@@ -323,4 +323,81 @@ test("solving for an input lands on the target from the safe side", () => {
   assert.ok(r.value > 0 && r.worst.pass && r.worst.ratio < 1.03, JSON.stringify(r));
   const over = analyse({ ...p, load: { ...p.load, q: r.value + 3 } }, { fast: true });
   assert.ok(!over.pass, "a little more load should fail");
+});
+
+// ------------------------------------------------------------------ Talus 1.2 options
+
+test("inputs Talus has to change or leave out are reported", () => {
+  const has = (p, re) => buildCases(complete(p)).warnings.some((w) => re.test(w));
+  assert.ok(has({ type: "revetment", geom: { crest: 0, toe: 5 } }, /must be above the seabed/));
+  assert.ok(has({ type: "revetment", water: { HWL: 0, LWL: 1 } }, /Low water .* above high water/));
+  assert.ok(has({ type: "section", base: 20 }, /hard base .* not below the lowest ground/i));
+  assert.ok(has({ type: "embankment", water: { on: true, level: 9 } }, /overtop/));
+  assert.ok(has({ type: "embankment", grids: { on: true, n: 30, spacing: 0.5 } }, /Only \d+ of the 30 geogrid layers/));
+  assert.ok(has({ type: "cut", piles: { on: true, x: 500 } }, /pile row is outside/));
+  assert.ok(has({ type: "cut", loads: [{ kind: "strip", at: 200, width: 3, q: 20 }] }, /past the end of the model/));
+  assert.ok(has({ type: "section", water: { mode: "flow", left: null, right: null } }, /flow net needs a water level/));
+  assert.equal(buildCases(complete({ type: "cut" })).warnings.length, 0, "the defaults need no notes");
+  // a revetment drawn upside down still solves, at the corrected levels
+  const r = analyse(complete({ type: "revetment", geom: { crest: 0, toe: 5 }, water: { HWL: 5.4, LWL: 5.2 } }), { fast: true });
+  assert.ok(r.warnings.length && r.cases.every((c) => c.error || Number.isFinite(c.F)));
+});
+
+test("a minimum slip depth keeps the search off a knife-edge punch under a line load", () => {
+  const p = { type: "cut", loads: [{ kind: "line", at: 0, V: 100, H: 0, permanent: true }] };
+  const shallow = analyse(complete(p), { fast: true }).cases[0];
+  assert.ok(shallow.local && shallow.F < 0.8, `flagged as local: F ${shallow.F}`);
+  const deep = analyse(complete({ ...p, advanced: { minDepth: 2 } }), { fast: true }).cases[0];
+  assert.ok(!deep.local && deep.F > shallow.F + 0.3 && deep.surface.depth >= 2 - 1e-6, `F ${deep.F}, depth ${deep.surface.depth}`);
+  // concentrated loads that stop the rigorous methods on every trial still give an answer
+  const hard = analyse(complete({ type: "cut", loads: [{ kind: "line", at: -3, V: 100, H: 30, permanent: true }] }), { fast: true });
+  assert.ok(hard.cases.every((c) => !c.error && Number.isFinite(c.F)), JSON.stringify(hard.cases.map((c) => c.error || c.F)));
+});
+
+test("non-circular surfaces of a revetment stay below the armour and underlayer", () => {
+  const p = complete({ type: "revetment", advanced: { noncircular: true } });
+  const built = buildCases(p);
+  const r = analyse(p, { fast: true });
+  for (const c of r.cases) {
+    const floor = built.cases.find((k) => k.key === c.key).minDepth;
+    assert.ok(c.surface.depth >= floor - 1e-6, `${c.key}: depth ${c.surface.depth} under ${floor}`);
+  }
+});
+
+test("water in a tension crack pushes the mass out: F falls as it fills", () => {
+  const F = (w) => analyse(complete({ type: "cut", advanced: { crack: 2, crackWater: w } }), { fast: true }).cases[0].F;
+  const dry = F(0), half = F(50), full = F(100);
+  assert.ok(full < half && half <= dry + 1e-9, `${dry} ${half} ${full}`);
+});
+
+test("earthquake: kh given directly, kv share and topographic factor", () => {
+  const p = (s) => complete({ type: "cut", seismic: { on: true, ag: 0.2, ground: "B", ...s } });
+  const kh = seismicCoefficients(p({ mode: "kh", kh: 0.12, kvRatio: 0 }), 6, 20);
+  assert.equal(kh.kh, 0.12); assert.equal(kh.kv, 0); assert.ok(kh.direct);
+  assert.ok(Math.abs(kh.amax - 0.24) < 1e-12, "ag still gives amax for Newmark");
+  const st = seismicCoefficients(p({ ST: "1.4" }), 6, 20);
+  assert.ok(Math.abs(st.kh - 0.5 * 0.2 * 1.2 * 1.4) < 1e-12);
+  const auto = seismicCoefficients(p({ ST: "auto" }), 40, 30);
+  assert.equal(auto.ST, 1.2);
+  const noAg = seismicCoefficients(p({ mode: "kh", kh: 0.1, ag: 0 }), 6, 20);
+  assert.equal(noAg.amax, null);
+  assert.equal(seismicCoefficients(p({ mode: "kh", kh: 0 }), 6, 20), null);
+  // a larger kh lowers F
+  const a = analyse(p({ mode: "kh", kh: 0.05 }), { fast: true }).cases.find((c) => c.key === "seismic");
+  const b = analyse(p({ mode: "kh", kh: 0.2 }), { fast: true }).cases.find((c) => c.key === "seismic");
+  assert.ok(b.F < a.F);
+});
+
+test("back-analysis: the weakest friction angle that meets every target", () => {
+  const p = complete({ type: "cut", seismic: { on: false }, soil: { preset: "sand" }, water: { on: false }, load: { q: 0 }, geom: { H: 6, cot: 2 } });
+  const goal = goalsFor(p).find((g) => g.k === "soil.phi");
+  assert.ok(goal && goalsFor(p).some((g) => g.k === "soil.c"));
+  const r = solveFor(p, "soil.phi");
+  assert.ok(r.value > 5 && r.value < 50 && r.worst.pass, JSON.stringify(r));
+  // dry sand, no load: F = tan φ / tan β is the infinite-slope bound, so φ ≥ atan(1.5 tan β)
+  assert.ok(r.value >= Math.atan(1.5 / 2) * 180 / Math.PI - 0.5, `${r.value}`);
+  const less = analyse({ ...p, soil: { ...p.soil, phi: r.value - 1 } }, { fast: true });
+  assert.ok(!less.pass, "a degree less should fail");
+  // layers of a drawn section can be solved for too
+  assert.ok(goalsFor(complete({ type: "section" })).some((g) => g.k === "layers.1.soil.phi"));
 });
