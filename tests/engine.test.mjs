@@ -401,3 +401,66 @@ test("back-analysis: the weakest friction angle that meets every target", () => 
   // layers of a drawn section can be solved for too
   assert.ok(goalsFor(complete({ type: "section" })).some((g) => g.k === "layers.1.soil.phi"));
 });
+
+// ------------------------------------------------------------------ Talus 1.3 options
+
+test("a given surface is checked as it is: the searched circle gives the searched F", () => {
+  const a = analyse(complete({ type: "cut" }), { fast: true }).cases[0];
+  const g = analyse(complete({ type: "cut", advanced: { given: { on: true, mode: "circle", ...a.surface.circle } } }), { fast: true });
+  assert.ok(Math.abs(g.cases[0].F - a.F) < 1e-6, `${g.cases[0].F} vs ${a.F}`);
+  assert.ok(g.warnings.some((w) => /Only the given surface/.test(w)));
+  const pts = a.surface.slip.map(([x, y]) => `${x}, ${y}`).join("\n");
+  const gp = analyse(complete({ type: "cut", advanced: { given: { on: true, mode: "points", points: pts } } }), { fast: true });
+  assert.ok(Math.abs(gp.cases[0].F - a.F) < 1e-3, `${gp.cases[0].F} vs ${a.F}`);
+  const miss = analyse(complete({ type: "cut", advanced: { given: { on: true, xc: 0, yc: 100, R: 5 } } }), { fast: true });
+  assert.ok(miss.cases.every((c) => /does not cut the slope/.test(c.error)));
+});
+
+test("search limits keep the slip's ends inside the ranges", () => {
+  const r = analyse(complete({ type: "cut", advanced: { limits: { on: true, e1: 36, e2: 42, x1: 6, x2: 9 } } }), { fast: true });
+  for (const c of r.cases) {
+    const xs = c.surface.slip.map((q) => q[0]);
+    assert.ok(Math.min(...xs) >= 6 - 1e-6 && Math.min(...xs) <= 9 + 1e-6 && Math.max(...xs) >= 36 - 1e-6 && Math.max(...xs) <= 42 + 1e-6, `${c.key}: ${Math.min(...xs)} to ${Math.max(...xs)}`);
+  }
+});
+
+test("su from a ratio of the effective overburden (SHANSEP)", () => {
+  const F = (soil) => analyse(complete({ type: "cut", seismic: { on: false }, soil: { preset: "softClay", ...soil } }), { fast: true }).cases.find((c) => c.key === "short").F;
+  // a ratio so high that the cap always governs is the same as a constant su
+  assert.ok(Math.abs(F({ su: 30, suGrad: 0, suRatio: 10, suMax: 30 }) - F({ su: 30, suGrad: 0 })) < 1e-9);
+  assert.ok(F({ su: 2, suRatio: 0.3 }) > F({ su: 2, suRatio: 0.2 }));
+});
+
+test("Eurocode design approaches and own partial factors", () => {
+  const p = (basis, extra = {}) => complete({ type: "cut", loads: [{ kind: "line", at: 3, V: 60, permanent: true }], design: { basis, ...extra } });
+  const long = (q) => buildCases(q).cases.find((c) => c.key === "long");
+  assert.equal(long(p("ec7c1")).model.factors.permanent, 1.35);
+  assert.equal(long(p("ec7c1")).model.factors.variable, 1.5);
+  assert.equal(long(p("ec7da2")).target, 1.1);
+  assert.equal(buildCases(p("ec7c1")).cases.find((c) => c.key === "seismic").model.factors.permanent, 1);
+  const own = long(p("custom", { factors: { tanphi: 1.2, c: 1.3, permanent: 1.1 } })).model.factors;
+  assert.deepEqual([own.tanphi, own.c, own.su, own.permanent, own.variable], [1.2, 1.3, 1, 1.1, 1]);
+  // factored permanent loads lower F
+  const F = (q) => analyse(q, { fast: true }).cases[0].F;
+  assert.ok(F(p("ec7c1")) < F(p("fos")));
+});
+
+test("ground anchors keep their full force while the slip passes in front of the bond", () => {
+  const base = { type: "cut", nails: { on: true, rows: 3, length: 14, T: 80, qb: 2 } };
+  const nail = analyse(complete(base), { fast: true }).cases[0].F;
+  const anchor = analyse(complete({ ...base, nails: { ...base.nails, type: "anchor", bond: 5 } }), { fast: true }).cases[0].F;
+  assert.ok(anchor > nail, `${anchor} vs ${nail}`);
+});
+
+test("concrete armour units and deep-water waves", () => {
+  for (const t of ["coreloc", "xbloc", "cube", "tetrapod"]) {
+    const r = analyse(complete({ type: "revetment", armour: { type: t }, geom: { cot: 1.5 } }), { fast: true });
+    const u = r.extras.armour.unit;
+    assert.equal(u.kind, t);
+    assert.ok(u.size > 0 && u.thickness > 0 && u.units100 > 0 && r.cases.every((c) => Number.isFinite(c.F)), t);
+  }
+  const big = analyse(complete({ type: "revetment", waves: { given: "deep", Hs: 8, Tp: 12, seabed: 0.01 } }), { fast: true }).extras.armour;
+  assert.ok(big.transform.breaking && big.Hs < 8 && big.Hs / big.h < 0.9, JSON.stringify(big.transform));
+  const deep = analyse(complete({ type: "revetment", geom: { toe: -30 }, waves: { given: "deep", Hs: 1, Tp: 5 } }), { fast: true }).extras.armour;
+  assert.ok(!deep.transform.breaking && Math.abs(deep.Hs - 1) < 0.1, JSON.stringify(deep.transform));
+});
