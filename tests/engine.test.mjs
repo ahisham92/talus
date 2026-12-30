@@ -505,3 +505,60 @@ test("joints: circles that do not follow them keep the mass strength; the plane 
   const into = analyse(complete({ type: "cut", water: { on: false }, seismic: { on: false }, load: { q: 0 }, geom: { H: 10, cot: 0.5 }, soil: { ...rock, jointDip: -40, jointC: 5, jointPhi: 30 } }), { fast: true }).cases[0];
   assert.notEqual(into.surface.kind, "joint");
 });
+
+// ------------------------------------------------------------------ Talus 1.5 options
+
+const caseF = (p, key) => { const r = analyse(complete(p), { fast: true }); return (key ? r.cases.find((c) => c.key === key) : r.cases[0]).F; };
+
+test("curved envelope with b = 1, d = 0 and a = tan φ' is the straight Mohr-Coulomb line", () => {
+  const base = { type: "cut", soil: { preset: "sand", c: 3, phi: 32 } };
+  const mc = caseF(base, "long");
+  const curve = caseF({ ...base, soil: { ...base.soil, curveA: Math.tan(32 * Math.PI / 180), curveB: 1, curveD: 0 } }, "long");
+  assert.ok(Math.abs(curve - mc) < 1e-6, `${curve} vs ${mc}`);
+  assert.ok(caseF({ ...base, soil: { ...base.soil, curveA: 0.3, curveB: 0.9 } }, "long") < mc);
+});
+
+test("Barton-Bandis with JRC 0 is the residual friction line", () => {
+  const rock = { type: "cut", water: { on: false }, seismic: { on: false }, load: { q: 0 }, geom: { H: 10, cot: 0.5 } };
+  const soil = { preset: "weakRock", c: 300, phi: 45, jointDip: 40, jointC: 0, jointPhi: 30 };
+  const mc = caseF({ ...rock, soil });
+  assert.ok(Math.abs(mc - Math.tan(30 * Math.PI / 180) / Math.tan(40 * Math.PI / 180)) < 2e-3, `${mc}`);
+  const bb0 = caseF({ ...rock, soil: { ...soil, jointJRC: 0.0001, jointJCS: 50 } });
+  assert.ok(Math.abs(bb0 - mc) < 1e-3, `${bb0} vs ${mc}`);
+  assert.ok(caseF({ ...rock, soil: { ...soil, jointJRC: 10, jointJCS: 50 } }) > 1.5 * mc);
+});
+
+test("anisotropy: steep bases weaker lowers F, 1 changes nothing", () => {
+  const base = { type: "cut", soil: { preset: "firmClay" } };
+  const F0 = caseF(base, "short");
+  assert.equal(caseF({ ...base, soil: { preset: "firmClay", aniso: 1 } }, "short"), F0);
+  assert.ok(caseF({ ...base, soil: { preset: "firmClay", aniso: 0.7 } }, "short") < F0);
+  assert.ok(caseF({ ...base, soil: { preset: "firmClay", aniso: 1.3 } }, "short") > F0);
+});
+
+test("suction above the water table: φb raises drained F, more with a higher cap", () => {
+  const base = { type: "cut", geom: { H: 8, cot: 1.5 }, soil: { preset: "silt" }, water: { on: true, back: 6, front: 0 } };
+  const F0 = caseF(base, "long"), F1 = caseF({ ...base, soil: { preset: "silt", phiB: 15, suctionMax: 20 } }, "long"), F2 = caseF({ ...base, soil: { preset: "silt", phiB: 15, suctionMax: 80 } }, "long");
+  assert.ok(F0 < F1 && F1 < F2, `${F0} ${F1} ${F2}`);
+});
+
+test("passive reinforcement gives a lower F than active when F > 1, and the same with none", () => {
+  const nails = { type: "cut", nails: { on: true }, geom: { H: 8, cot: 0.5 }, soil: { preset: "sand" }, seismic: { on: false } };
+  const a = caseF(nails), p = caseF({ ...nails, advanced: { reinf: "passive" } });
+  assert.ok(a > 1 && p < a && p > 1, `${a} ${p}`);
+  const plain = { type: "cut" };
+  assert.equal(caseF({ ...plain, advanced: { reinf: "passive" } }), caseF(plain));
+});
+
+test("rock wedge: tab data, earthquake lower, and a wedge that cannot daylight", () => {
+  const w = analyse(complete({ type: "cut", geom: { H: 20, cot: 0.5 }, wedge: { on: true } }), { fast: true }).extras.wedge;
+  assert.equal(w.static.mode, "wedge");
+  assert.ok(w.static.F > 0 && w.seismic.F < w.static.F);
+  const no = analyse(complete({ type: "cut", geom: { H: 20, cot: 0.5 }, wedge: { on: true, j1: { dip: 50, dir: 330 }, j2: { dip: 55, dir: 30 } } }), { fast: true });
+  assert.equal(no.extras.wedge.static.F, null);
+  assert.ok(no.warnings.some((s) => s.startsWith("Rock wedge")));
+  // water and a bolt
+  const wet = analyse(complete({ type: "cut", geom: { H: 20, cot: 0.5 }, wedge: { on: true, water: 100 } }), { fast: true }).extras.wedge;
+  const bolt = analyse(complete({ type: "cut", geom: { H: 20, cot: 0.5 }, wedge: { on: true, T: 2000 } }), { fast: true }).extras.wedge;
+  assert.ok(wet.static.F < w.static.F && bolt.static.F > w.static.F);
+});
