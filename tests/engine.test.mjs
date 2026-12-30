@@ -464,3 +464,44 @@ test("concrete armour units and deep-water waves", () => {
   const deep = analyse(complete({ type: "revetment", geom: { toe: -30 }, waves: { given: "deep", Hs: 1, Tp: 5 } }), { fast: true }).extras.armour;
   assert.ok(!deep.transform.breaking && Math.abs(deep.Hs - 1) < 0.1, JSON.stringify(deep.transform));
 });
+
+// ------------------------------------------------------------------ Talus 1.4 options
+
+test("trapezoidal strip loads: uniform when q2 = q, heavier near the crest is worse", () => {
+  const F = (L) => analyse(complete({ type: "cut", load: { q: 0 }, loads: [L] }), { fast: true }).cases[0].F;
+  const u = F({ kind: "strip", at: 1, width: 6, q: 20 });
+  assert.ok(Math.abs(F({ kind: "strip", at: 1, width: 6, q: 20, q2: 20 }) - u) < 1e-12);
+  assert.ok(F({ kind: "strip", at: 1, width: 6, q: 40, q2: 0 }) < F({ kind: "strip", at: 1, width: 6, q: 0, q2: 40 }));
+  // a triangle 40 to 0 carries the same total as a uniform 20
+  const b = buildCases(complete({ type: "cut", load: { q: 0 }, loads: [{ kind: "strip", at: 1, width: 6, q: 40, q2: 0 }] }));
+  const s = b.cases[0].model.strips[0];
+  assert.equal((s.q + s.q2) / 2 * (s.x2 - s.x1), 120);
+});
+
+test("construction pore pressures (B̄) lower the end-of-construction F", () => {
+  const p = (B) => complete({ type: "embankment", soil: { preset: "silt" }, water: { on: false }, seismic: { on: false }, construction: { on: true, Bfill: B, Bfound: B } });
+  const F = (B) => analyse(p(B), { fast: true }).cases.find((c) => c.key === "eocB").F;
+  const long = analyse(p(0.5), { fast: true }).cases.find((c) => c.key === "long").F;
+  assert.ok(F(0.6) < F(0.2) && F(0.2) < long + 1e-9, `${F(0.6)} ${F(0.2)} ${long}`);
+});
+
+test("staged construction: no consolidation is the same as building at once; consolidation helps", () => {
+  const base = { type: "embankment", geom: { H: 6, cot: 2.5 }, soil: { preset: "softClay" }, water: { on: false }, seismic: { on: false } };
+  const once = analyse(complete(base), { fast: true }).cases.find((c) => c.key === "eoc").F;
+  const F = (U) => analyse(complete({ ...base, stages: { on: true, ratio: 0.22, rows: [{ h: 3, U }] } }), { fast: true }).cases.find((c) => c.key === "eoc").F;
+  assert.ok(Math.abs(F(0) - once) < 1e-9, `${F(0)} vs ${once}`);
+  assert.ok(F(90) > F(50) && F(50) > once);
+  const r = analyse(complete({ ...base, stages: { on: true, rows: [{ h: 3, U: 90 }] } }), { fast: true });
+  assert.ok(r.cases.some((c) => c.key === "stage1" && c.F > 0));
+});
+
+test("joints: circles that do not follow them keep the mass strength; the plane search finds them", () => {
+  const rock = { preset: "weakRock", c: 300, phi: 45 };
+  const plain = analyse(complete({ type: "cut", water: { on: false }, seismic: { on: false }, load: { q: 0 }, geom: { H: 10, cot: 0.5 }, soil: rock }), { fast: true }).cases[0];
+  const joint = analyse(complete({ type: "cut", water: { on: false }, seismic: { on: false }, load: { q: 0 }, geom: { H: 10, cot: 0.5 }, soil: { ...rock, jointDip: 40, jointC: 5, jointPhi: 30 } }), { fast: true }).cases[0];
+  assert.equal(joint.surface.kind, "joint");
+  assert.ok(joint.F < 0.6 * plain.F, `${joint.F} vs ${plain.F}`);
+  // joints dipping into the slope cannot daylight: no plane, and little change
+  const into = analyse(complete({ type: "cut", water: { on: false }, seismic: { on: false }, load: { q: 0 }, geom: { H: 10, cot: 0.5 }, soil: { ...rock, jointDip: -40, jointC: 5, jointPhi: 30 } }), { fast: true }).cases[0];
+  assert.notEqual(into.surface.kind, "joint");
+});
